@@ -1,0 +1,65 @@
+# ── Artefatti di build HyenaOS (rigenerabili con `make`) ──────────────────────
+
+# Object files ovunque
+*.o
+
+# Immagini kernel / ISO / dischi
+/hyenaos.elf
+/hyenaos.iso
+/disk.img
+/disk-test.img
+/data.qcow2
+/data.img
+/ext2.img
+/initrd.tar
+
+# Directory generate interamente dalla build
+/iso/
+/initrd/
+
+# Programmi utente compilati (ELF senza estensione) — si tengono solo i sorgenti
+/user/*
+!/user/*.c
+!/user/*.h
+!/user/*.ld
+
+# Binari di test (rigenerati da NASM) — si tengono solo i sorgenti .asm
+/test/*
+!/test/*.asm
+!/test/*.c
+!/test/*.cpp
+!/test/*.h
+
+# Screenshot / log temporanei dell'harness
+/tools/*.png
+/tools/*.ppm
+/tools/*.log
+tools/gen_font_atlas
+
+# BearSSL vendored (build artifacts)
+hyenaos/vendor/bearssl/
+hyenaos/vendor/libbearssl.a
+vendor/bearssl/
+vendor/libbearssl.a
+
+hyenaos/vendor/litehtml/
+hyenaos/vendor/liblitehtml.a
+vendor/litehtml/
+vendor/liblitehtml.a
+
+# ARM64 build artifacts
+kernel/arch/arm64/*.o
+kernel/arch/arm64/*.elf
+kernel/arch/arm64/*.elf
+kernel/arch/arm64/arm64-disk.img
+
+# Generated build outputs (assets, rootfs)
+/build/
+
+# Third-party sources fetched by the build
+/vendor/doomgeneric-src/
+/prebuilt/
+
+# Third-party sources and build products fetched by the Makefile
+/vendor/
+/userland/hyena-wl/hyena-wl

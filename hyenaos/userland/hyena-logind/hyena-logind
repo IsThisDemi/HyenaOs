@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""hyena-logind — the parts of systemd-logind's D-Bus API (org.freedesktop.login1)
+and of timedated's (org.freedesktop.timedate1, read-only) that desktop programs
+use, on the system bus.
+
+HyenaOS has one graphical session: the desktop of user hyena (uid 1000) on
+seat0.  Programs ask logind for it (ListSessions, GetSessionByPID, the
+Session's properties), take inhibitor locks while playing video or copying
+files (Inhibit returns a descriptor; closing it releases the lock), ask
+whether they may power off, and listen for Lock/Unlock and PrepareForSleep.
+Powering off and restarting are done by reboot(2), after PrepareForShutdown.
+
+Runs as root, started with the system bus by /usr/lib/hyenaos/system-bus.
+"""
+import os, pwd, subprocess, sys, time
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+BUS_NAME = "org.freedesktop.login1"
+ROOT = "/org/freedesktop/login1"
+SESSION_ID = "1"
+SESSION = ROOT + "/session/_31"          # systemd escapes a leading digit: "1" -> "_31"
+SEAT = ROOT + "/seat/seat0"
+USER_UID = 1000
+
+def user_info():
+    try:
+        pw = pwd.getpwuid(USER_UID)
+        return pw.pw_name, pw.pw_gid
+    except KeyError:
+        return "hyena", USER_UID
+USER_NAME, USER_GID = user_info()
+USER = f"{ROOT}/user/_{USER_UID}"
+BOOT_USEC = int((time.time() - time.monotonic()) * 1e6)
+
+XML = f"""
+<node>
+  <interface name="org.freedesktop.login1.Manager">
+    <method name="GetSession"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+    <method name="GetSessionByPID"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
+    <method name="GetUser"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
+    <method name="GetUserByPID"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
+    <method name="GetSeat"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+    <method name="ListSessions"><arg type="a(susso)" direction="out"/></method>
+    <method name="ListUsers"><arg type="a(uso)" direction="out"/></method>
+    <method name="ListSeats"><arg type="a(so)" direction="out"/></method>
+    <method name="ListInhibitors"><arg type="a(ssssuu)" direction="out"/></method>
+    <method name="Inhibit">
+      <arg name="what" type="s" direction="in"/><arg name="who" type="s" direction="in"/>
+      <arg name="why" type="s" direction="in"/><arg name="mode" type="s" direction="in"/>
+      <arg type="h" direction="out"/>
+    </method>
+    <method name="LockSession"><arg type="s" direction="in"/></method>
+    <method name="UnlockSession"><arg type="s" direction="in"/></method>
+    <method name="LockSessions"/>
+    <method name="UnlockSessions"/>
+    <method name="ActivateSession"><arg type="s" direction="in"/></method>
+    <method name="PowerOff"><arg type="b" direction="in"/></method>
+    <method name="Reboot"><arg type="b" direction="in"/></method>
+    <method name="Halt"><arg type="b" direction="in"/></method>
+    <method name="Suspend"><arg type="b" direction="in"/></method>
+    <method name="Hibernate"><arg type="b" direction="in"/></method>
+    <method name="CanPowerOff"><arg type="s" direction="out"/></method>
+    <method name="CanReboot"><arg type="s" direction="out"/></method>
+    <method name="CanHalt"><arg type="s" direction="out"/></method>
+    <method name="CanSuspend"><arg type="s" direction="out"/></method>
+    <method name="CanHibernate"><arg type="s" direction="out"/></method>
+    <method name="CanHybridSleep"><arg type="s" direction="out"/></method>
+    <method name="CanSuspendThenHibernate"><arg type="s" direction="out"/></method>
+    <signal name="SessionNew"><arg type="s"/><arg type="o"/></signal>
+    <signal name="SessionRemoved"><arg type="s"/><arg type="o"/></signal>
+    <signal name="PrepareForShutdown"><arg type="b"/></signal>
+    <signal name="PrepareForSleep"><arg type="b"/></signal>
+    <property name="IdleHint" type="b" access="read"/>
+    <property name="IdleSinceHint" type="t" access="read"/>
+    <property name="BlockInhibited" type="s" access="read"/>
+    <property name="DelayInhibited" type="s" access="read"/>
+    <property name="PreparingForShutdown" type="b" access="read"/>
+    <property name="PreparingForSleep" type="b" access="read"/>
+    <property name="Docked" type="b" access="read"/>
+    <property name="LidClosed" type="b" access="read"/>
+    <property name="OnExternalPower" type="b" access="read"/>
+    <property name="NAutoVTs" type="u" access="read"/>
+    <property name="KillUserProcesses" type="b" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.login1.Session">
+    <method name="Activate"/>
+    <method name="Lock"/>
+    <method name="Unlock"/>
+    <method name="Terminate"/>
+    <method name="SetIdleHint"><arg type="b" direction="in"/></method>
+    <method name="SetLockedHint"><arg type="b" direction="in"/></method>
+    <method name="SetType"><arg type="s" direction="in"/></method>
+    <method name="TakeControl"><arg type="b" direction="in"/></method>
+    <method name="ReleaseControl"/>
+    <signal name="Lock"/>
+    <signal name="Unlock"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="User" type="(uo)" access="read"/>
+    <property name="Name" type="s" access="read"/>
+    <property name="Timestamp" type="t" access="read"/>
+    <property name="TimestampMonotonic" type="t" access="read"/>
+    <property name="VTNr" type="u" access="read"/>
+    <property name="Seat" type="(so)" access="read"/>
+    <property name="TTY" type="s" access="read"/>
+    <property name="Display" type="s" access="read"/>
+    <property name="Remote" type="b" access="read"/>
+    <property name="RemoteHost" type="s" access="read"/>
+    <property name="RemoteUser" type="s" access="read"/>
+    <property name="Service" type="s" access="read"/>
+    <property name="Desktop" type="s" access="read"/>
+    <property name="Scope" type="s" access="read"/>
+    <property name="Leader" type="u" access="read"/>
+    <property name="Audit" type="u" access="read"/>
+    <property name="Type" type="s" access="read"/>
+    <property name="Class" type="s" access="read"/>
+    <property name="Active" type="b" access="read"/>
+    <property name="State" type="s" access="read"/>
+    <property name="IdleHint" type="b" access="read"/>
+    <property name="IdleSinceHint" type="t" access="read"/>
+    <property name="LockedHint" type="b" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.login1.User">
+    <property name="UID" type="u" access="read"/>
+    <property name="GID" type="u" access="read"/>
+    <property name="Name" type="s" access="read"/>
+    <property name="Timestamp" type="t" access="read"/>
+    <property name="RuntimePath" type="s" access="read"/>
+    <property name="Service" type="s" access="read"/>
+    <property name="Slice" type="s" access="read"/>
+    <property name="Display" type="(so)" access="read"/>
+    <property name="State" type="s" access="read"/>
+    <property name="Sessions" type="a(so)" access="read"/>
+    <property name="IdleHint" type="b" access="read"/>
+    <property name="Linger" type="b" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.login1.Seat">
+    <method name="SwitchTo"><arg type="u" direction="in"/></method>
+    <property name="Id" type="s" access="read"/>
+    <property name="ActiveSession" type="(so)" access="read"/>
+    <property name="CanGraphical" type="b" access="read"/>
+    <property name="CanTTY" type="b" access="read"/>
+    <property name="Sessions" type="a(so)" access="read"/>
+    <property name="IdleHint" type="b" access="read"/>
+  </interface>
+</node>
+"""
+
+class Logind:
+    def __init__(s, conn):
+        s.conn = conn
+        s.locked = False
+        s.idle = False
+        s.inhibitors = {}            # write end of the pipe -> (what, who, why, mode, uid, pid)
+        s.shutting_down = False
+        info = Gio.DBusNodeInfo.new_for_xml(XML)
+        register = getattr(conn, "register_object_with_closures2", None) or conn.register_object
+        iface = {i.name.rsplit(".", 1)[1]: i for i in info.interfaces}
+        # the session is also reachable as "auto" and "self", as with systemd
+        for path in (SESSION, ROOT + "/session/auto", ROOT + "/session/self"):
+            register(path, iface["Session"], s.session_call, s.session_prop, None)
+        register(ROOT, iface["Manager"], s.manager_call, s.manager_prop, None)
+        for path in (USER, ROOT + "/user/self"):
+            register(path, iface["User"], None, s.user_prop, None)
+        for path in (SEAT, ROOT + "/seat/auto", ROOT + "/seat/self"):
+            register(path, iface["Seat"], s.seat_call, s.seat_prop, None)
+
+    # ── helpers ─────────────────────────────────────────────────────────────
+    def emit(s, path, iface, name, args=None):
+        s.conn.emit_signal(None, path, "org.freedesktop.login1." + iface, name, args)
+
+    def caller_uid(s, sender):
+        try:
+            r = s.conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                 "GetConnectionUnixUser", GLib.Variant("(s)", (sender,)),
+                                 GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 2000, None)
+            return r.unpack()[0]
+        except GLib.Error:
+            return -1
+
+    def caller_pid(s, sender):
+        try:
+            r = s.conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                 "GetConnectionUnixProcessID", GLib.Variant("(s)", (sender,)),
+                                 GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 2000, None)
+            return r.unpack()[0]
+        except GLib.Error:
+            return 0
+
+    def inhibited(s, mode):
+        what = set()
+        for (w, _who, _why, m, _u, _p) in s.inhibitors.values():
+            if m == mode: what.update(w.split(":"))
+        return ":".join(sorted(what))
+
+    def set_locked(s, locked):
+        if s.locked == locked: return
+        s.locked = locked
+        s.emit(SESSION, "Session", "Lock" if locked else "Unlock")
+        s.changed(SESSION, "Session", {"LockedHint": GLib.Variant("b", locked)})
+
+    def changed(s, path, iface, props):
+        s.conn.emit_signal(None, path, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                           GLib.Variant("(sa{sv}as)", ("org.freedesktop.login1." + iface, props, [])))
+
+    def power(s, cmd):
+        """Announces the shutdown, gives programs holding delay locks a moment, powers off."""
+        s.shutting_down = True
+        s.emit(ROOT, "Manager", "PrepareForShutdown", GLib.Variant("(b)", (True,)))
+        delay = 2000 if s.inhibited("delay") else 200
+        GLib.timeout_add(delay, lambda: (subprocess.run(["sync"]), subprocess.run([cmd]), False)[-1])
+
+    # ── org.freedesktop.login1.Manager ──────────────────────────────────────
+    def manager_call(s, conn, sender, path, iface, method, params, inv):
+        a = params.unpack()
+        session_list = [(SESSION_ID, USER_UID, USER_NAME, "seat0", SESSION)]
+        if method in ("GetSession",):
+            if a[0] in (SESSION_ID, "auto", "self", ""): return inv.return_value(GLib.Variant("(o)", (SESSION,)))
+            return inv.return_dbus_error("org.freedesktop.login1.NoSuchSession", f"No session '{a[0]}' known")
+        if method == "GetSessionByPID":
+            return inv.return_value(GLib.Variant("(o)", (SESSION,)))
+        if method in ("GetUser", "GetUserByPID"):
+            if method == "GetUser" and a[0] != USER_UID:
+                return inv.return_dbus_error("org.freedesktop.login1.NoSuchUser", f"No user {a[0]} known or logged in")
+            return inv.return_value(GLib.Variant("(o)", (USER,)))
+        if method == "GetSeat":
+            if a[0] in ("seat0", "auto", "self", ""): return inv.return_value(GLib.Variant("(o)", (SEAT,)))
+            return inv.return_dbus_error("org.freedesktop.login1.NoSuchSeat", f"No seat '{a[0]}' known")
+        if method == "ListSessions": return inv.return_value(GLib.Variant("(a(susso))", (session_list,)))
+        if method == "ListUsers": return inv.return_value(GLib.Variant("(a(uso))", ([(USER_UID, USER_NAME, USER)],)))
+        if method == "ListSeats": return inv.return_value(GLib.Variant("(a(so))", ([("seat0", SEAT)],)))
+        if method == "ListInhibitors":
+            return inv.return_value(GLib.Variant("(a(ssssuu))", (list(s.inhibitors.values()),)))
+        if method == "Inhibit":
+            what, who, why, mode = a
+            if mode not in ("block", "delay"):
+                return inv.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "Invalid mode")
+            r, w = os.pipe()
+            s.inhibitors[w] = (what, who, why, mode, max(s.caller_uid(sender), 0), s.caller_pid(sender))
+            # the lock lasts while the caller keeps its end open
+            GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, w, GLib.IOCondition.ERR | GLib.IOCondition.HUP, s.release, None)
+            fds = Gio.UnixFDList.new()
+            idx = fds.append(r)
+            os.close(r)
+            s.changed(ROOT, "Manager", {("BlockInhibited" if mode == "block" else "DelayInhibited"):
+                                        GLib.Variant("s", s.inhibited(mode))})
+            return inv.return_value_with_unix_fd_list(GLib.Variant("(h)", (idx,)), fds)
+        if method in ("LockSession", "LockSessions"):
+            s.set_locked(True); return inv.return_value(None)
+        if method in ("UnlockSession", "UnlockSessions"):
+            s.set_locked(False); return inv.return_value(None)
+        if method == "ActivateSession": return inv.return_value(None)
+        if method in ("PowerOff", "Reboot", "Halt"):
+            uid = s.caller_uid(sender)
+            if uid not in (0, USER_UID):
+                return inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Not the session's user")
+            inv.return_value(None)
+            s.power("reboot" if method == "Reboot" else "poweroff")
+            return
+        if method in ("Suspend", "Hibernate"):
+            return inv.return_dbus_error("org.freedesktop.DBus.Error.NotSupported", "Sleep is not supported")
+        if method in ("CanPowerOff", "CanReboot", "CanHalt"):
+            return inv.return_value(GLib.Variant("(s)", ("yes",)))
+        if method.startswith("Can"):
+            return inv.return_value(GLib.Variant("(s)", ("na",)))
+        inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    def release(s, fd, cond, *_):
+        rec = s.inhibitors.pop(fd, None)
+        try: os.close(fd)
+        except OSError: pass
+        if rec:
+            mode = rec[3]
+            s.changed(ROOT, "Manager", {("BlockInhibited" if mode == "block" else "DelayInhibited"):
+                                        GLib.Variant("s", s.inhibited(mode))})
+        return False
+
+    def manager_prop(s, conn, sender, path, iface, name):
+        v = {"IdleHint": ("b", s.idle), "IdleSinceHint": ("t", 0),
+             "BlockInhibited": ("s", s.inhibited("block")), "DelayInhibited": ("s", s.inhibited("delay")),
+             "PreparingForShutdown": ("b", s.shutting_down), "PreparingForSleep": ("b", False),
+             "Docked": ("b", False), "LidClosed": ("b", False), "OnExternalPower": ("b", True),
+             "NAutoVTs": ("u", 0), "KillUserProcesses": ("b", False)}.get(name)
+        return GLib.Variant(*v) if v else None
+
+    # ── the session, the user, the seat ─────────────────────────────────────
+    def session_call(s, conn, sender, path, iface, method, params, inv):
+        if method == "Lock": s.set_locked(True)
+        elif method == "Unlock": s.set_locked(False)
+        elif method == "SetLockedHint": s.set_locked(params.unpack()[0])
+        elif method == "SetIdleHint":
+            s.idle = params.unpack()[0]
+            s.changed(SESSION, "Session", {"IdleHint": GLib.Variant("b", s.idle)})
+        inv.return_value(None)
+
+    def session_prop(s, conn, sender, path, iface, name):
+        v = {"Id": ("s", SESSION_ID), "User": ("(uo)", (USER_UID, USER)), "Name": ("s", USER_NAME),
+             "Timestamp": ("t", BOOT_USEC), "TimestampMonotonic": ("t", 0), "VTNr": ("u", 1),
+             "Seat": ("(so)", ("seat0", SEAT)), "TTY": ("s", ""), "Display": ("s", ""),
+             "Remote": ("b", False), "RemoteHost": ("s", ""), "RemoteUser": ("s", ""),
+             "Service": ("s", "hyenaos"), "Desktop": ("s", "HyenaOS"), "Scope": ("s", "session-1.scope"),
+             "Leader": ("u", 1), "Audit": ("u", 1), "Type": ("s", "wayland"), "Class": ("s", "user"),
+             "Active": ("b", True), "State": ("s", "active"), "IdleHint": ("b", s.idle),
+             "IdleSinceHint": ("t", 0), "LockedHint": ("b", s.locked)}.get(name)
+        return GLib.Variant(*v) if v else None
+
+    def user_prop(s, conn, sender, path, iface, name):
+        v = {"UID": ("u", USER_UID), "GID": ("u", USER_GID), "Name": ("s", USER_NAME),
+             "Timestamp": ("t", BOOT_USEC), "RuntimePath": ("s", f"/run/user/{USER_UID}"),
+             "Service": ("s", f"user@{USER_UID}.service"), "Slice": ("s", f"user-{USER_UID}.slice"),
+             "Display": ("(so)", (SESSION_ID, SESSION)), "State": ("s", "active"),
+             "Sessions": ("a(so)", [(SESSION_ID, SESSION)]), "IdleHint": ("b", s.idle),
+             "Linger": ("b", False)}.get(name)
+        return GLib.Variant(*v) if v else None
+
+    def seat_call(s, conn, sender, path, iface, method, params, inv):
+        inv.return_value(None)
+
+    def seat_prop(s, conn, sender, path, iface, name):
+        v = {"Id": ("s", "seat0"), "ActiveSession": ("(so)", (SESSION_ID, SESSION)),
+             "CanGraphical": ("b", True), "CanTTY": ("b", False),
+             "Sessions": ("a(so)", [(SESSION_ID, SESSION)]), "IdleHint": ("b", s.idle)}.get(name)
+        return GLib.Variant(*v) if v else None
+
+
+TIMEDATE_XML = """
+<node>
+  <interface name="org.freedesktop.timedate1">
+    <property name="Timezone" type="s" access="read"/>
+    <property name="LocalRTC" type="b" access="read"/>
+    <property name="CanNTP" type="b" access="read"/>
+    <property name="NTP" type="b" access="read"/>
+    <property name="NTPSynchronized" type="b" access="read"/>
+    <property name="TimeUSec" type="t" access="read"/>
+    <property name="RTCTimeUSec" type="t" access="read"/>
+  </interface>
+</node>
+"""
+
+def current_timezone():
+    """The zone /etc/localtime points into (the time zone System Settings sets)."""
+    try:
+        target = os.path.realpath("/etc/localtime")
+        if "/zoneinfo/" in target: return target.split("/zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    try:
+        with open("/etc/timezone") as f: return f.read().strip() or "UTC"
+    except OSError:
+        return "UTC"
+
+class Timedate:
+    """org.freedesktop.timedate1, read-only: changing the zone goes through
+    hyena-admind (System Settings ▸ Date & Time), which checks the password."""
+    def __init__(s, conn):
+        info = Gio.DBusNodeInfo.new_for_xml(TIMEDATE_XML)
+        register = getattr(conn, "register_object_with_closures2", None) or conn.register_object
+        register("/org/freedesktop/timedate1", info.interfaces[0], None, s.prop, None)
+
+    def prop(s, conn, sender, path, iface, name):
+        now = int(time.time() * 1e6)
+        v = {"Timezone": ("s", current_timezone()), "LocalRTC": ("b", True), "CanNTP": ("b", False),
+             "NTP": ("b", False), "NTPSynchronized": ("b", False), "TimeUSec": ("t", now),
+             "RTCTimeUSec": ("t", now)}.get(name)
+        return GLib.Variant(*v) if v else None
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("hyena-logind: run it as root")
+    loop = GLib.MainLoop()
+    conn = None
+    for _ in range(100):                      # the bus may still be starting
+        try:
+            conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None); break
+        except GLib.Error:
+            time.sleep(0.1)
+    if conn is None:
+        sys.exit("hyena-logind: no system bus")
+    Logind(conn)
+    Timedate(conn)
+    for name in (BUS_NAME, "org.freedesktop.timedate1"):
+        Gio.bus_own_name_on_connection(conn, name, Gio.BusNameOwnerFlags.NONE, None,
+                                       lambda c, n: (print(f"hyena-logind: lost {n}", file=sys.stderr), loop.quit()))
+    loop.run()
+
+if __name__ == "__main__":
+    main()

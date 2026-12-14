@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=HyenaOS
+Comment=Adwaita with macOS-style window controls
+[X-GNOME-Metatheme]
+GtkTheme=HyenaOS
+IconTheme=Adwaita
+CursorTheme=Adwaita

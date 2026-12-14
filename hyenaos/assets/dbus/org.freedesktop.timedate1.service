@@ -1,0 +1,6 @@
+# hyena-logind serves it: started at boot (system-bus), so activation only
+# answers "already running" — GDBus proxies ask for it before using it.
+[D-BUS Service]
+Name=org.freedesktop.timedate1
+Exec=/usr/bin/hyena-logind
+User=root

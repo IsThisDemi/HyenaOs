@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=App Store
+GenericName=Software
+Comment=Find, install and remove apps from deepin and Alpine Linux
+Exec=/usr/bin/hyena-store
+Icon=deepin-app-store
+StartupWMClass=org.hyenaos.AppStore
+Categories=System;PackageManager;
+Keywords=install;software;apps;packages;store;download;remove;

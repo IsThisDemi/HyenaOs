@@ -1,0 +1,9 @@
+#!/bin/sh
+# The system message bus and the system services on it.  Started as root by
+# the window server at boot (wm_start_services).
+mkdir -p /run/dbus
+rm -f /run/dbus/system_bus_socket /run/dbus/pid
+dbus-daemon --system --nofork --nopidfile >> /var/log/dbus-system.log 2>&1 &
+i=0
+while [ ! -e /run/dbus/system_bus_socket ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+exec hyena-logind >> /var/log/hyena-logind.log 2>&1

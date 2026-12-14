@@ -1,0 +1,10 @@
+# System-wide default applications (XDG MIME applications spec).
+[Default Applications]
+application/x-ms-dos-executable=wine.desktop
+application/x-msdownload=wine.desktop
+application/vnd.microsoft.portable-executable=wine.desktop
+inode/directory=dde-file-manager.desktop
+text/plain=deepin-editor.desktop
+image/png=deepin-image-viewer.desktop
+image/jpeg=deepin-image-viewer.desktop
+application/pdf=deepin-reader.desktop

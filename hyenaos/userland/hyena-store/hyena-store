@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""App Store — finds, installs and removes software on HyenaOS (GTK 4 +
+libadwaita).
+
+Two sources behind one window:
+  • deepin 25 packages (Debian format, glibc) through hyena-deb;
+  • Alpine Linux packages (musl) through apk.
+The Discover page is a curated catalogue of applications; Search looks
+through every package of both repositories; Installed lists the applications
+on the system (from their desktop entries) and which package they came from.
+Installing and removing go through hyena-admind, which asks for the
+administrator password."""
+import glob, gzip, io, json, os, re, subprocess, sys, tarfile, threading
+
+sys.path.insert(0, "/usr/lib/hyenaos/python")
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from hyenaos_common import Admin, install_css, with_admin
+
+# The curated catalogue: (source, package, desktop id, name, summary, category, icon)
+CATALOGUE = [
+    ("deb", "dde-file-manager", "dde-file-manager", "File Manager", "Browse, search and organise your files", "Productivity", "dde-file-manager"),
+    ("deb", "deepin-editor", "deepin-editor", "Text Editor", "A fast editor with tabs and syntax highlighting", "Productivity", "deepin-editor"),
+    ("deb", "deepin-reader", "deepin-reader", "Document Viewer", "PDF, DjVu and XPS documents", "Productivity", "deepin-reader"),
+    ("deb", "dde-calendar", "dde-calendar", "Calendar", "Your days, weeks and months at a glance", "Productivity", "dde-calendar"),
+    ("deb", "deepin-voice-note", "deepin-voice-note", "Voice Notes", "Text and voice notes", "Productivity", "deepin-voice-note"),
+    ("deb", "deepin-compressor", "deepin-compressor", "Archive Manager", "Create and open zip, 7z, tar and more", "Utilities", "deepin-compressor"),
+    ("deb", "deepin-calculator", "deepin-calculator", "Calculator", "Standard and scientific calculator", "Utilities", "deepin-calculator"),
+    ("deb", "deepin-system-monitor", "deepin-system-monitor", "System Monitor", "Processes, CPU, memory and network", "Utilities", "deepin-system-monitor"),
+    ("deb", "deepin-terminal", "deepin-terminal", "Deepin Terminal", "Split panes, tabs and remote sessions", "Utilities", "deepin-terminal"),
+    ("deb", "deepin-font-manager", "deepin-font-manager", "Font Manager", "Preview and install fonts", "Utilities", "deepin-font-manager"),
+    ("deb", "deepin-log-viewer", "deepin-log-viewer", "Log Viewer", "Read the system's logs", "Utilities", "deepin-log-viewer"),
+    ("deb", "deepin-picker", "deepin-picker", "Color Picker", "Pick any colour on the screen", "Utilities", "deepin-picker"),
+    ("deb", "deepin-image-viewer", "deepin-image-viewer", "Image Viewer", "Look through your pictures", "Graphics", "deepin-image-viewer"),
+    ("deb", "deepin-album", "deepin-album", "Album", "Your photo library", "Graphics", "deepin-album"),
+    ("deb", "deepin-draw", "deepin-draw", "Draw", "A simple drawing app", "Graphics", "deepin-draw"),
+    ("apk", "gimp", "gimp", "GIMP", "The GNU Image Manipulation Program", "Graphics", "gimp"),
+    ("apk", "inkscape", "org.inkscape.Inkscape", "Inkscape", "Professional vector graphics", "Graphics", "inkscape"),
+    ("apk", "krita", "org.kde.krita", "Krita", "Digital painting", "Graphics", "krita"),
+    ("apk", "blender", "blender", "Blender", "3D creation suite", "Graphics", "blender"),
+    ("deb", "deepin-music", "deepin-music", "Music", "Play and organise your music", "Multimedia", "deepin-music"),
+    ("deb", "deepin-movie", "deepin-movie", "Movie", "A video player for every format", "Multimedia", "deepin-movie"),
+    ("deb", "deepin-camera", "deepin-camera", "Camera", "Photos and videos from your camera", "Multimedia", "deepin-camera"),
+    ("deb", "deepin-screen-recorder", "deepin-screen-recorder", "Screen Capture", "Screenshots and screen recordings", "Multimedia", "deepin-screen-recorder"),
+    ("apk", "vlc", "vlc", "VLC", "The media player that plays everything", "Multimedia", "vlc"),
+    ("apk", "audacity", "audacity", "Audacity", "Record and edit audio", "Multimedia", "audacity"),
+    ("apk", "kdenlive", "org.kde.kdenlive", "Kdenlive", "Video editing", "Multimedia", "kdenlive"),
+    ("apk", "firefox", "firefox", "Firefox", "The web browser from Mozilla", "Internet", "firefox"),
+    ("apk", "chromium", "chromium", "Chromium", "The open-source browser behind Chrome", "Internet", "chromium"),
+    ("apk", "thunderbird", "thunderbird", "Thunderbird", "Mail, calendar and chat", "Internet", "thunderbird"),
+    ("apk", "transmission-gtk", "transmission-gtk", "Transmission", "Download with BitTorrent", "Internet", "transmission"),
+    ("apk", "libreoffice", "libreoffice-startcenter", "LibreOffice", "Documents, spreadsheets and presentations", "Office", "libreoffice-startcenter"),
+    ("apk", "supertux", "supertux2", "SuperTux", "Classic 2D platform game", "Games", "supertux"),
+    ("apk", "luanti", "org.luanti.luanti", "Luanti", "Voxel worlds to build and explore", "Games", "luanti"),
+    ("apk", "xonotic", "xonotic", "Xonotic", "Fast-paced arena shooter", "Games", "xonotic"),
+    ("apk", "lbreakouthd", "lbreakouthd", "LBreakoutHD", "Break the bricks", "Games", "lbreakouthd"),
+    ("apk", "kicad", "org.kicad.kicad", "KiCad", "Electronics design", "Development", "kicad"),
+    ("apk", "wine", "wine", "Wine", "Run Windows programs", "Utilities", "wine"),
+]
+CATEGORIES = ["Productivity", "Graphics", "Multimedia", "Internet", "Office", "Games", "Utilities", "Development"]
+CAT_ICONS = {"Productivity": "x-office-document-symbolic", "Graphics": "applications-graphics-symbolic",
+             "Multimedia": "applications-multimedia-symbolic", "Internet": "web-browser-symbolic",
+             "Office": "x-office-spreadsheet-symbolic", "Games": "applications-games-symbolic",
+             "Utilities": "applications-utilities-symbolic", "Development": "applications-engineering-symbolic"}
+
+
+# ── package databases ──────────────────────────────────────────────────────
+def installed_deb():
+    try:
+        with open("/var/lib/hyena-deb/installed.json") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"packages": {}, "owners": {}}
+
+
+def installed_apk():
+    """{package: version} and {path: package} from apk's database."""
+    pk, owners = {}, {}
+    try:
+        with open("/lib/apk/db/installed", encoding="utf-8", errors="replace") as f:
+            name = ver = d = None
+            for line in f:
+                line = line.rstrip("\n")
+                if line.startswith("P:"): name = line[2:]
+                elif line.startswith("V:"): ver = line[2:]; pk[name] = ver
+                elif line.startswith("F:"): d = line[2:]
+                elif line.startswith("R:") and name and d is not None: owners["/" + d + "/" + line[2:]] = name
+                elif not line: name = d = None
+    except OSError:
+        pass
+    return pk, owners
+
+
+def deb_index():
+    """[(name, version, summary)] from hyena-deb's lists."""
+    out = []
+    for path in glob.glob("/var/lib/hyena-deb/lists/*.Packages"):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            name = ver = desc = None
+            for line in f:
+                if line.startswith("Package: "): name = line[9:].strip()
+                elif line.startswith("Version: "): ver = line[9:].strip()
+                elif line.startswith("Description: "): desc = line[13:].strip()
+                elif line == "\n":
+                    if name and not name.endswith(("-dbgsym", "-dev", "-doc")): out.append((name, ver or "", desc or ""))
+                    name = ver = desc = None
+    return out
+
+
+def apk_index():
+    out = []
+    for path in glob.glob("/var/cache/apk/APKINDEX.*.tar.gz"):
+        try:
+            with tarfile.open(path, "r:gz") as t:
+                data = t.extractfile("APKINDEX").read().decode("utf-8", "replace")
+        except (OSError, KeyError, tarfile.TarError):
+            continue
+        name = ver = desc = None
+        for line in data.splitlines():
+            if line.startswith("P:"): name = line[2:]
+            elif line.startswith("V:"): ver = line[2:]
+            elif line.startswith("T:"): desc = line[2:]
+            elif not line:
+                if name and not name.endswith(("-dev", "-doc", "-dbg", "-lang", "-pyc", "-static")): out.append((name, ver or "", desc or ""))
+                name = ver = desc = None
+    return out
+
+
+class Store(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.hyenaos.AppStore", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.admin = Admin()
+        self.busy = set()
+        self.index = None
+
+    # ── state ─────────────────────────────────────────────────────────────
+    def refresh_installed(self):
+        self.deb = installed_deb()
+        self.apk, self.apk_owner = installed_apk()
+
+    def is_installed(self, src, pkg):
+        return pkg in (self.deb["packages"] if src == "deb" else self.apk)
+
+    ICON_DIRS = [f"/usr/share/icons/bloom/apps/{n}" for n in (512, 256, 128, 96, 64, 48)] + \
+                ["/usr/share/icons/hicolor/scalable/apps"] + \
+                [f"/usr/share/icons/hicolor/{n}x{n}/apps" for n in (512, 256, 128, 96, 64, 48)] + ["/usr/share/pixmaps"]
+
+    def icon_for(self, name, size=64):
+        """The app's icon file, looked up like the desktop does (bloom, hicolor, pixmaps)."""
+        path = self.icon_cache.get(name)
+        if path is None:
+            path = ""
+            if name.startswith("/") and os.path.exists(name):
+                path = name
+            else:
+                for d in self.ICON_DIRS:
+                    for ext in (".svg", ".png"):
+                        if os.path.exists(f"{d}/{name}{ext}"):
+                            path = f"{d}/{name}{ext}"; break
+                    if path: break
+            self.icon_cache[name] = path
+        if path:
+            img = Gtk.Image.new_from_file(path)
+            img.set_pixel_size(size)
+            return img
+        return Gtk.Image(icon_name="application-x-executable", pixel_size=size)
+
+    # ── an app card / row ─────────────────────────────────────────────────
+    def action_button(self, src, pkg, desktop=None):
+        btn = Gtk.Button(valign=Gtk.Align.CENTER)
+        def update():
+            if pkg in self.busy:
+                btn.set_label("Working…"); btn.set_sensitive(False); btn.set_css_classes(["pill"])
+            elif self.is_installed(src, pkg):
+                btn.set_label("Open" if desktop and os.path.exists(f"/usr/share/applications/{desktop}.desktop") else "Remove")
+                btn.set_sensitive(True); btn.set_css_classes(["pill"])
+            else:
+                btn.set_label("Get"); btn.set_sensitive(True); btn.set_css_classes(["pill", "suggested-action"])
+        def clicked(b):
+            if self.is_installed(src, pkg):
+                if b.get_label() == "Open":
+                    subprocess.Popen(["sh", "-c", f"exec gtk-launch {desktop} || exec {desktop}"], start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    self.run_op("remove", src, pkg)
+            else:
+                self.run_op("install", src, pkg)
+        btn.connect("clicked", clicked)
+        update()
+        self.updaters.append(update)
+        return btn
+
+    def remove_button(self, src, pkg):
+        b = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove", css_classes=["flat"])
+        b.connect("clicked", lambda *_: self.run_op("remove", src, pkg))
+        def update(): b.set_visible(self.is_installed(src, pkg) and pkg not in self.busy)
+        update(); self.updaters.append(update)
+        return b
+
+    def run_op(self, op, src, pkg):
+        verb = "install" if op == "install" else "remove"
+        self.busy.add(pkg); self.update_all()
+        self.progress.set_visible(True); self.progress_label.set_text(f"{verb.capitalize()}ing {pkg}…")
+        self.progress_bar.set_fraction(0)
+        def progress(line):
+            m = re.match(r"\[(\d+)/(\d+)\]|\((\d+)/(\d+)\)", line)
+            if m:
+                a, b = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+                self.progress_bar.set_fraction(int(a) / max(1, int(b)))
+            else:
+                self.progress_bar.pulse()
+            self.progress_label.set_text(line[:120])
+        def done(r, e):
+            self.busy.discard(pkg)
+            self.progress.set_visible(False)
+            self.refresh_installed(); self.update_all()
+            if e: self.toast(f"Could not {verb} {pkg}: {e}")
+            else: self.toast(f"{pkg} {'installed' if op == 'install' else 'removed'}")
+            self.rebuild_installed()
+        with_admin(self.win, self.admin, f"App Store wants to {verb} “{pkg}”.",
+                   {"op": op, "source": src, "packages": [pkg]}, done, progress)
+
+    def update_all(self):
+        for u in self.updaters: u()
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=4))
+
+    def card(self, entry):
+        src, pkg, desktop, name, summary, cat, icon = entry
+        box = Gtk.Box(spacing=14, css_classes=["card", "store-card"])
+        box.append(self.icon_for(icon, 64))
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True, valign=Gtk.Align.CENTER)
+        v.append(Gtk.Label(label=name, xalign=0, css_classes=["heading"]))
+        v.append(Gtk.Label(label=summary, xalign=0, wrap=True, css_classes=["dim-label"]))
+        v.append(Gtk.Label(label="deepin" if src == "deb" else "Alpine Linux", xalign=0, css_classes=["caption", "dim-label"]))
+        box.append(v)
+        box.append(self.action_button(src, pkg, desktop))
+        return box
+
+    def grid(self, entries):
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, min_children_per_line=1, max_children_per_line=3,
+                           column_spacing=12, row_spacing=12, homogeneous=True, margin_start=24, margin_end=24,
+                           margin_top=12, margin_bottom=24)
+        for e in entries:
+            flow.append(self.card(e))
+        return flow
+
+    # ── pages ─────────────────────────────────────────────────────────────
+    def page_discover(self):
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        v.append(Gtk.Label(label="Discover", xalign=0, css_classes=["hero"], margin_start=24, margin_top=18))
+        v.append(Gtk.Label(label="Hand-picked apps for HyenaOS — deepin's system apps and the best of Linux.",
+                           xalign=0, css_classes=["dim-label"], margin_start=24))
+        for cat in CATEGORIES:
+            items = [e for e in CATALOGUE if e[5] == cat]
+            if not items: continue
+            v.append(Gtk.Label(label=cat, xalign=0, css_classes=["title-2"], margin_start=24, margin_top=18))
+            v.append(self.grid(items))
+        return Gtk.ScrolledWindow(child=v, vexpand=True)
+
+    def page_category(self, cat):
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        v.append(Gtk.Label(label=cat, xalign=0, css_classes=["hero"], margin_start=24, margin_top=18))
+        v.append(self.grid([e for e in CATALOGUE if e[5] == cat]))
+        return Gtk.ScrolledWindow(child=v, vexpand=True)
+
+    def page_search(self):
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=24, margin_end=24, margin_top=18)
+        self.search = Gtk.SearchEntry(placeholder_text="Search apps and packages in deepin and Alpine")
+        v.append(self.search)
+        self.results = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        self.search_status = Gtk.Label(label="Type to search more than 60,000 packages.", css_classes=["dim-label"])
+        v.append(self.search_status)
+        v.append(self.results)
+        self.search.connect("search-changed", self.on_search)
+        return Gtk.ScrolledWindow(child=v, vexpand=True)
+
+    def load_index(self):
+        if self.index is not None: return
+        self.index = []
+        self.search_status.set_text("Loading the package catalogues…")
+        def work():
+            idx = [("deb", *x) for x in deb_index()] + [("apk", *x) for x in apk_index()]
+            GLib.idle_add(lambda: (setattr(self, "index", idx), self.search_status.set_text(f"{len(idx):,} packages"), self.on_search(self.search)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_search(self, entry):
+        q = entry.get_text().strip().lower()
+        while (r := self.results.get_row_at_index(0)) is not None: self.results.remove(r)
+        if not q or not self.index: return
+        # curated apps first, then packages whose name matches, then descriptions
+        hits = [e for e in CATALOGUE if q in e[3].lower() or q in e[1] or q in e[4].lower()]
+        names = {e[1] for e in hits}
+        scored = []
+        for src, name, ver, desc in self.index:
+            if name in names: continue
+            if q in name: scored.append((0 if name.startswith(q) else 1, len(name), src, name, ver, desc))
+            elif len(q) > 2 and q in desc.lower(): scored.append((2, len(name), src, name, ver, desc))
+        scored.sort()
+        for e in hits:
+            self.results.append(self.result_row(e[0], e[1], e[4], e[6], e[2]))
+        for _, _, src, name, ver, desc in scored[:60]:
+            self.results.append(self.result_row(src, name, f"{desc} · {ver}", name, None))
+        self.search_status.set_text(f"{len(hits) + len(scored)} results" + (" (showing 60)" if len(scored) > 60 else ""))
+
+    def result_row(self, src, pkg, summary, icon, desktop):
+        row = Adw.ActionRow(title=GLib.markup_escape_text(pkg), subtitle=GLib.markup_escape_text(summary[:140]))
+        row.add_prefix(self.icon_for(icon, 40))
+        row.add_suffix(Gtk.Label(label="deepin" if src == "deb" else "Alpine", css_classes=["caption", "dim-label"]))
+        row.add_suffix(self.action_button(src, pkg, desktop))
+        return row
+
+    def page_installed(self):
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=24, margin_end=24, margin_top=18, margin_bottom=24)
+        v.append(Gtk.Label(label="Installed", xalign=0, css_classes=["hero"]))
+        self.installed_list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        v.append(self.installed_list)
+        self.rebuild_installed()
+        return Gtk.ScrolledWindow(child=v, vexpand=True)
+
+    def rebuild_installed(self):
+        if not hasattr(self, "installed_list"): return
+        while (r := self.installed_list.get_row_at_index(0)) is not None: self.installed_list.remove(r)
+        apps = []
+        for path in sorted(glob.glob("/usr/share/applications/*.desktop")):
+            name = icon = None; hidden = False
+            try:
+                for line in open(path, encoding="utf-8", errors="replace"):
+                    if line.startswith("[") and not line.startswith("[Desktop Entry]") and name: break
+                    if line.startswith("Name=") and not name: name = line[5:].strip()
+                    elif line.startswith("Icon="): icon = line[5:].strip()
+                    elif line.startswith("NoDisplay=true"): hidden = True
+            except OSError:
+                continue
+            if hidden or not name: continue
+            src = pkg = None
+            if path in self.deb.get("owners", {}): src, pkg = "deb", self.deb["owners"][path]
+            elif path in self.apk_owner: src, pkg = "apk", self.apk_owner[path]
+            apps.append((name.lower(), name, icon or "", src, pkg, os.path.basename(path)[:-8]))
+        for _, name, icon, src, pkg, did in sorted(apps):
+            row = Adw.ActionRow(title=GLib.markup_escape_text(name),
+                                subtitle=GLib.markup_escape_text(f"{pkg} · {'deepin' if src == 'deb' else 'Alpine Linux'}" if pkg else "Part of HyenaOS"))
+            row.add_prefix(self.icon_for(icon, 40))
+            if pkg: row.add_suffix(self.remove_button(src, pkg))
+            self.installed_list.append(row)
+
+    # ── window ────────────────────────────────────────────────────────────
+    def do_activate(self):
+        if getattr(self, "win", None):
+            self.win.present(); return
+        install_css()
+        self.updaters = []
+        self.refresh_installed()
+        self.icon_cache = {}
+        self.win = Adw.ApplicationWindow(application=self, title="App Store", default_width=1180, default_height=760)
+        self.toasts = Adw.ToastOverlay()
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        pages = [("Discover", "starred-symbolic", self.page_discover()),
+                 ("Search", "system-search-symbolic", self.page_search())]
+        pages += [(c, CAT_ICONS[c], self.page_category(c)) for c in CATEGORIES]
+        pages += [("Installed", "emblem-ok-symbolic", self.page_installed())]
+        lst = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        for i, (title, icon, w) in enumerate(pages):
+            stack.add_named(w, title)
+            row = Gtk.Box(spacing=12, margin_top=5, margin_bottom=5, margin_start=6)
+            row.append(Gtk.Image(icon_name=icon)); row.append(Gtk.Label(label=title, xalign=0))
+            lst.append(row)
+        def header(row, before):                     # a line between Search, the categories and Installed
+            i = row.get_index()
+            row.set_header(Gtk.Separator(margin_top=6, margin_bottom=6, margin_start=8, margin_end=8)
+                           if i in (2, len(pages) - 1) else None)
+        lst.set_header_func(header)
+        rows, i = [], 0
+        while (r := lst.get_row_at_index(i)) is not None:
+            rows.append(r); i += 1
+        title_w = Adw.WindowTitle(title="Discover")
+        def on_row(l, r):
+            if r is None or not r.get_selectable(): return
+            idx = [x for x in rows if x.get_selectable()].index(r)
+            t, _, w = pages[idx]
+            stack.set_visible_child(w); title_w.set_title(t)
+            if t == "Search": self.load_index(); self.search.grab_focus()
+            if t == "Installed": self.refresh_installed(); self.rebuild_installed()
+        lst.connect("row-selected", on_row)
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh the package catalogues")
+        def do_refresh(*_):
+            self.progress.set_visible(True); self.progress_label.set_text("Refreshing the catalogues…")
+            def done(r, e):
+                self.progress.set_visible(False); self.index = None
+                self.toast(f"Could not refresh: {e}" if e else "Catalogues up to date")
+            with_admin(self.win, self.admin, "App Store wants to refresh the package catalogues.", {"op": "refresh"}, done,
+                       lambda l: (self.progress_bar.pulse(), self.progress_label.set_text(l[:120])))
+        refresh.connect("clicked", do_refresh)
+        side = Adw.ToolbarView(); side.add_top_bar(Adw.HeaderBar(show_title=False))
+        side.set_content(Gtk.ScrolledWindow(child=lst))
+        content = Adw.ToolbarView(); hb = Adw.HeaderBar(title_widget=title_w); hb.pack_end(refresh); content.add_top_bar(hb)
+        # progress bar at the bottom while something installs
+        self.progress = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_start=16, margin_end=16, margin_top=8,
+                                margin_bottom=10, visible=False)
+        self.progress_label = Gtk.Label(xalign=0, css_classes=["caption"], ellipsize=3)
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress.append(self.progress_label); self.progress.append(self.progress_bar)
+        content.add_bottom_bar(self.progress)
+        content.set_content(stack)
+        split = Adw.NavigationSplitView(min_sidebar_width=200, max_sidebar_width=240)
+        split.set_sidebar(Adw.NavigationPage(child=side, title="App Store"))
+        split.set_content(Adw.NavigationPage(child=content, title="App Store"))
+        self.toasts.set_child(split)
+        self.win.set_content(self.toasts)
+        lst.select_row(lst.get_row_at_index(0))
+        self.win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(Store().run(sys.argv))

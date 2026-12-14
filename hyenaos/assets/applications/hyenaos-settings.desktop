@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=System Settings
+GenericName=Settings
+Comment=Appearance, wallpaper, Dock, network, users, date and time
+Exec=/usr/bin/hyena-settings
+Icon=preferences-system
+StartupWMClass=org.hyenaos.Settings
+Categories=Settings;System;
+Keywords=preferences;wallpaper;dock;appearance;dark;accent;network;password;user;time;zone;about;

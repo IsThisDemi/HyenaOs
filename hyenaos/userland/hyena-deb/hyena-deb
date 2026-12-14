@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""hyena-deb — installs Debian-format packages (deepin 25 "crimson", arm64)
+next to the Alpine userland.
+
+HyenaOS's base system is Alpine (musl, files in /usr/lib).  deepin's packages
+are built for glibc and follow Debian's multiarch layout: libraries live in
+/usr/lib/aarch64-linux-gnu, glibc's loader is /lib/ld-linux-aarch64.so.1 and
+the Qt/DTK plugin paths are under the multiarch directory, so the two worlds
+sit side by side.  What could clash (tools in /usr/bin, files in /etc) is not
+overwritten: a file that already exists and does not belong to hyena-deb is
+kept and reported.
+
+    hyena-deb update                 fetch the package lists
+    hyena-deb install PKG...         install packages and their dependencies
+    hyena-deb remove PKG...          remove packages (not their dependencies)
+    hyena-deb list                   installed packages
+    hyena-deb files PKG              files of an installed package
+    hyena-deb show PKG               a package's record from the lists
+    hyena-deb plan PKG...            what install would fetch, without doing it
+    hyena-deb reinstall PKG...       unpack installed packages again
+    hyena-deb verify [PKG...]        files that differ from their package (md5sums)
+
+Options: --root DIR (install into DIR instead of /: used to build the system
+image on the host), --cache DIR (downloaded .debs), -y (no questions).
+
+Packages are checked against the SHA256 sums in the lists, and the lists
+against the Release file.  Maintainer scripts are not run; what they do that
+matters for desktop apps is done here: the `update-alternatives --install`
+links of postinst scripts (libblas.so.3, for one), glib-compile-schemas, and
+the ld.so cache of glibc (`ldconfig` of the installed libc, when present).
+"""
+import hashlib, io, json, lzma, os, re, shutil, subprocess, sys, tarfile, time, urllib.request
+
+MIRROR = "https://community-packages.deepin.com/beige"
+SUITE = "crimson"
+COMPONENTS = ["main", "community"]
+ARCH = "arm64"
+STATE = "var/lib/hyena-deb"
+UA = {"User-Agent": "hyena-deb/1.0"}
+
+# Packages never installed: they manage a Debian system (we have apk), or
+# are the Debian side of things HyenaOS provides itself.  Their dependents
+# still install; these names count as satisfied.
+SKIP = {
+    "dpkg", "debconf", "debconf-2.0", "cdebconf", "perl-base", "perl", "init-system-helpers", "base-files",
+    "base-passwd", "bash", "coreutils", "dash", "debianutils", "diffutils", "findutils", "grep", "gzip",
+    "hostname", "login", "mount", "ncurses-base", "ncurses-bin", "sed", "sysvinit-utils", "tar", "util-linux",
+    "systemd", "systemd-sysv", "libpam-systemd", "systemd-timesyncd", "udev", "dbus", "dbus-bin", "dbus-daemon",
+    "dbus-system-bus-common", "dbus-session-bus-common", "dbus-user-session", "dbus-x11", "default-dbus-session-bus",
+    "dbus-session-bus", "policykit-1", "polkitd", "pkexec", "adduser", "passwd", "procps", "sensible-utils",
+    "lsb-base", "sysv-rc", "ucf", "install-info", "libc-dev-bin", "gpgv", "apt", "deepin-desktop-base",
+    "deepin-desktop-server", "deepin-desktop-community", "dde-session-shell", "dde-session", "startdde",
+}
+
+def log(*a): print(*a, file=sys.stderr, flush=True)
+
+def vkey(v):
+    """Debian version ordering key (epoch:upstream-revision)."""
+    ep, _, rest = v.partition(":") if ":" in v else ("0", "", v)
+    up, _, rev = rest.rpartition("-") if "-" in rest else (rest, "", "0")
+    def part(s):
+        out = []
+        while s:
+            m = re.match(r"[^0-9]*", s); a = m.group(0); s = s[len(a):]
+            out.append([(ord(c) if c.isalpha() else (ord(c) + 256 if c != "~" else -1)) for c in a] + [0])
+            m = re.match(r"[0-9]*", s); d = m.group(0); s = s[len(d):]
+            out.append(int(d) if d else 0)
+        return out
+    return (int(ep) if ep.isdigit() else 0, part(up), part(rev))
+
+def vcmp(a, op, b):
+    ka, kb = vkey(a), vkey(b)
+    return {"<<": ka < kb, "<=": ka <= kb, "=": ka == kb, ">=": ka >= kb, ">>": ka > kb}[op]
+
+class Repo:
+    def __init__(s, root):
+        s.root = root
+        s.state = os.path.join(root, STATE)
+        os.makedirs(os.path.join(s.state, "lists"), exist_ok=True)
+        os.makedirs(os.path.join(s.state, "info"), exist_ok=True)
+        s.pkgs = {}            # name -> record (newest)
+        s.provides = {}        # virtual -> [names]
+        s.db = s.load_db()
+
+    # ── lists ───────────────────────────────────────────────────────────────
+    def fetch(s, url):
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
+                    return r.read()
+            except Exception as e:
+                if attempt == 3: raise
+                log(f"  retry {url}: {e}"); time.sleep(2 * (attempt + 1))
+
+    def update(s):
+        rel = s.fetch(f"{MIRROR}/dists/{SUITE}/Release").decode()
+        sums = {}
+        sect = None
+        for line in rel.splitlines():
+            if line.startswith("SHA256:"): sect = "sha"; continue
+            if line and not line.startswith(" "): sect = None
+            if sect == "sha":
+                h, size, name = line.split()
+                sums[name] = h
+        for c in COMPONENTS:
+            name = f"{c}/binary-{ARCH}/Packages.xz"
+            log(f"Fetching {SUITE}/{name}")
+            data = s.fetch(f"{MIRROR}/dists/{SUITE}/{name}")
+            if hashlib.sha256(data).hexdigest() != sums.get(name):
+                sys.exit(f"hyena-deb: {name}: checksum does not match the Release file")
+            with open(os.path.join(s.state, "lists", f"{c}.Packages"), "wb") as f:
+                f.write(lzma.decompress(data))
+        log("Package lists updated.")
+
+    def load_lists(s):
+        if s.pkgs: return
+        for c in COMPONENTS:
+            p = os.path.join(s.state, "lists", f"{c}.Packages")
+            if not os.path.exists(p):
+                sys.exit("hyena-deb: no package lists; run 'hyena-deb update'")
+            with open(p, encoding="utf-8", errors="replace") as f:
+                rec = {}; key = None
+                for line in f:
+                    line = line.rstrip("\n")
+                    if not line:
+                        if rec: s.add(rec, c)
+                        rec = {}; key = None; continue
+                    if line[0] in " \t":
+                        if key: rec[key] += "\n" + line
+                        continue
+                    key, _, val = line.partition(":")
+                    rec[key] = val.strip()
+                if rec: s.add(rec, c)
+
+    def add(s, rec, comp):
+        n = rec.get("Package"); a = rec.get("Architecture")
+        if not n or a not in (ARCH, "all"): return
+        rec["_comp"] = comp
+        old = s.pkgs.get(n)
+        if old and vkey(old["Version"]) >= vkey(rec["Version"]): return
+        s.pkgs[n] = rec
+        for p in s.split_rel(rec.get("Provides", "")):
+            for alt in p: s.provides.setdefault(alt[0], []).append((n, alt[2]))   # (provider, version or None)
+
+    @staticmethod
+    def split_rel(field):
+        """'a (>= 1) | b, c' -> [[(a, '>=', '1'), (b, None, None)], [(c, None, None)]]"""
+        out = []
+        for group in field.split(","):
+            group = group.strip()
+            if not group: continue
+            alts = []
+            for alt in group.split("|"):
+                m = re.match(r"\s*([^\s(:]+)(?::\w+)?\s*(?:\(\s*([<>=]+)\s*([^)\s]+)\s*\))?", alt)
+                if m: alts.append((m.group(1), m.group(2), m.group(3)))
+            if alts: out.append(alts)
+        return out
+
+    # ── state ───────────────────────────────────────────────────────────────
+    def load_db(s):
+        p = os.path.join(s.state, "installed.json")
+        if os.path.exists(p):
+            with open(p) as f: return json.load(f)
+        return {"packages": {}, "owners": {}}
+    def save_db(s):
+        p = os.path.join(s.state, "installed.json")
+        with open(p + ".new", "w") as f: json.dump(s.db, f)
+        os.replace(p + ".new", p)
+
+    # ── resolution ──────────────────────────────────────────────────────────
+    def satisfies(s, name, op, ver, chosen):
+        """A package name (real or provided) satisfying the relation, or None."""
+        if name in SKIP: return "<skip>"
+        if name in chosen: return name
+        inst = s.db["packages"].get(name)
+        if inst and (not op or vcmp(inst["version"], op, ver)): return name
+        rec = s.pkgs.get(name)
+        if rec and (not op or vcmp(rec["Version"], op, ver)): return name
+        # virtual packages: an unversioned relation takes any provider, a
+        # versioned one only a provider that declares a matching version
+        prov = [p for (p, pv) in s.provides.get(name, []) if not op or (pv and vcmp(pv, op, ver))]
+        for p in prov:
+            if p in chosen or p in s.db["packages"]: return p
+        return sorted(prov)[0] if prov else None
+
+    def resolve(s, names):
+        s.load_lists()
+        chosen, order, missing = set(), [], []
+        stack = [(n, None, None) for n in names]
+        def visit(n):
+            if n in chosen or n in SKIP or n in s.db["packages"]: return
+            rec = s.pkgs.get(n)
+            if not rec: missing.append(n); return
+            chosen.add(n)
+            for field in ("Pre-Depends", "Depends"):
+                for group in s.split_rel(rec.get(field, "")):
+                    pick = None
+                    for (dn, op, dv) in group:
+                        pick = s.satisfies(dn, op, dv, chosen)
+                        if pick: break
+                    if not pick: missing.append(" | ".join(g[0] for g in group) + f" (for {n})"); continue
+                    if pick != "<skip>": visit(pick)
+            order.append(n)
+        for n in names:
+            if n not in s.pkgs and n not in s.provides: sys.exit(f"hyena-deb: unknown package {n}")
+            visit(n if n in s.pkgs else sorted(p for (p, _) in s.provides[n])[0])
+        return order, missing
+
+    # ── installation ────────────────────────────────────────────────────────
+    def target(s, path):
+        """Where a package path goes: Debian's merged /bin, /sbin, /lib live in /usr."""
+        p = "/" + path.lstrip("./")
+        for d in ("/bin", "/sbin", "/lib"):
+            if p == d or p.startswith(d + "/"): p = "/usr" + p; break
+        return p
+
+    def deb_members(s, data):
+        if not data.startswith(b"!<arch>\n"): raise ValueError("not a .deb")
+        i, out = 8, {}
+        while i + 60 <= len(data):
+            hdr = data[i:i + 60]; name = hdr[:16].decode().strip().rstrip("/"); size = int(hdr[48:58])
+            out[name] = data[i + 60:i + 60 + size]
+            i += 60 + size + (size & 1)
+        return out
+
+    def open_tar(s, name, blob):
+        if name.endswith(".zst"):
+            blob = subprocess.run(["zstd", "-dc"], input=blob, stdout=subprocess.PIPE, check=True).stdout
+            return tarfile.open(fileobj=io.BytesIO(blob), mode="r:")
+        return tarfile.open(fileobj=io.BytesIO(blob), mode="r:*")
+
+    def download(s, rec, cache):
+        fn = rec["Filename"]; dst = os.path.join(cache, os.path.basename(fn))
+        if os.path.exists(dst):
+            with open(dst, "rb") as f: data = f.read()
+            if hashlib.sha256(data).hexdigest() == rec["SHA256"]: return data
+        data = s.fetch(f"{MIRROR}/{fn}")
+        if hashlib.sha256(data).hexdigest() != rec["SHA256"]:
+            raise ValueError(f"{fn}: SHA256 mismatch")
+        with open(dst, "wb") as f: f.write(data)
+        return data
+
+    # ── update-alternatives ─────────────────────────────────────────────────
+    @staticmethod
+    def postinst_alternatives(script):
+        """(link, name, path, priority) of every `update-alternatives --install`
+        in a maintainer script, with its --slave links (priority of the master)."""
+        text = re.sub(r"\\\n", " ", script)
+        text = text.replace("${DEB_HOST_MULTIARCH}", "aarch64-linux-gnu").replace("$DEB_HOST_MULTIARCH", "aarch64-linux-gnu")
+        out = []
+        for line in text.splitlines():
+            if "update-alternatives" not in line or "--install" not in line: continue
+            w = line.split()
+            try: k = w.index("--install")
+            except ValueError: continue
+            if len(w) < k + 5 or not w[k + 4].lstrip("-").isdigit(): continue
+            link, name, path, prio = w[k + 1], w[k + 2], w[k + 3], int(w[k + 4])
+            if "$" in link + path: continue                         # needs the shell: not ours
+            out.append((link, name, path, prio))
+            j = k + 5
+            while j + 3 < len(w) + 0 and w[j] == "--slave":
+                if "$" not in w[j + 1] + w[j + 3]: out.append((w[j + 1], w[j + 2], w[j + 3], prio))
+                j += 4
+        return out
+
+    def apply_alternatives(s):
+        """Points each alternative's link at its best installed choice."""
+        alts = s.db.setdefault("alternatives", {})
+        for name, a in alts.items():
+            best = None
+            for path, (prio, pkg) in a["choices"].items():
+                if pkg in s.db["packages"] and os.path.lexists(os.path.join(s.root, path.lstrip("/"))):
+                    if best is None or prio > best[1]: best = (path, prio)
+            dst = os.path.join(s.root, a["link"].lstrip("/"))
+            cur = os.readlink(dst) if os.path.islink(dst) else None
+            if best is None:
+                if cur is not None and cur in a["choices"]: os.unlink(dst)
+                continue
+            if cur == best[0]: continue
+            if os.path.lexists(dst) and cur not in a["choices"]: continue   # a real file: not ours to replace
+            if cur is not None: os.unlink(dst)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.symlink(best[0], dst)
+
+    def install_one(s, n, data):
+        rec = s.pkgs[n]; m = s.deb_members(data)
+        cn = next((k for k in m if k.startswith("control.tar")), None)
+        if cn:
+            with s.open_tar(cn, m[cn]) as t:
+                ti = next((x for x in t.getmembers() if x.name in ("./postinst", "postinst")), None)
+                f = t.extractfile(ti) if ti else None
+                if f:
+                    alts = s.db.setdefault("alternatives", {})
+                    for link, name, path, prio in s.postinst_alternatives(f.read().decode("utf-8", "replace")):
+                        a = alts.setdefault(name, {"link": link, "choices": {}})
+                        a["link"] = link; a["choices"][path] = (prio, n)
+        dn = next(k for k in m if k.startswith("data.tar"))
+        files, kept = [], []
+        owners = s.db["owners"]
+        with s.open_tar(dn, m[dn]) as t:
+            for ti in t.getmembers():
+                p = s.target(ti.name)
+                if p == "/usr" or p == "/": continue
+                dst = os.path.join(s.root, p.lstrip("/"))
+                if ti.isdir():
+                    if not os.path.isdir(dst) and not os.path.islink(dst): os.makedirs(dst, exist_ok=True)
+                    continue
+                exists = os.path.lexists(dst)
+                if exists and owners.get(p) is None:
+                    kept.append(p); continue                        # belongs to Alpine (or the user)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                if exists:
+                    if os.path.isdir(dst) and not os.path.islink(dst): kept.append(p); continue
+                    os.unlink(dst)
+                if ti.issym():
+                    os.symlink(ti.linkname, dst)
+                elif ti.islnk():
+                    src = os.path.join(s.root, s.target(ti.linkname).lstrip("/"))
+                    try: os.link(src, dst)
+                    except OSError: shutil.copyfile(src, dst)
+                elif ti.isfile():
+                    with t.extractfile(ti) as src, open(dst, "wb") as out: shutil.copyfileobj(src, out)
+                    os.chmod(dst, ti.mode & 0o7777)
+                else:
+                    continue
+                files.append(p); owners[p] = n
+        s.db["packages"][n] = {"version": rec["Version"], "files": files}
+        return kept
+
+    def post_install(s, names):
+        # glibc's loader at the path in PT_INTERP, and its cache
+        ld = os.path.join(s.root, "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1")
+        link = os.path.join(s.root, "lib/ld-linux-aarch64.so.1")
+        if os.path.lexists(ld) and not os.path.lexists(link):
+            os.symlink("/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", link)
+        # Debian is "usrmerged": linker scripts and .pc files name /lib/aarch64-linux-gnu
+        multi = os.path.join(s.root, "lib/aarch64-linux-gnu")
+        if os.path.isdir(os.path.join(s.root, "usr/lib/aarch64-linux-gnu")) and not os.path.lexists(multi):
+            os.symlink("/usr/lib/aarch64-linux-gnu", multi)
+        schemas = os.path.join(s.root, "usr/share/glib-2.0/schemas")
+        if s.root == "/" and os.path.isdir(schemas) and shutil.which("glib-compile-schemas"):
+            subprocess.run(["glib-compile-schemas", schemas], check=False)
+
+    def install(s, names, cache, yes):
+        order, missing = s.resolve(names)
+        if missing:
+            log("Not found (ignored): " + ", ".join(sorted(set(missing))))
+        if not order: log("Nothing to install."); return
+        size = sum(int(s.pkgs[n].get("Size", 0)) for n in order)
+        inst = sum(int(s.pkgs[n].get("Installed-Size", 0)) for n in order)
+        log(f"{len(order)} packages: {size / 1e6:.1f} MB to download, {inst / 1e3:.1f} MB installed.")
+        if not yes and sys.stdin.isatty():
+            if input("Continue? [Y/n] ").strip().lower() not in ("", "y", "yes"): return
+        os.makedirs(cache, exist_ok=True)
+        t0 = time.time(); done = 0
+        all_kept = []
+        for i, n in enumerate(order):
+            rec = s.pkgs[n]
+            log(f"[{i + 1}/{len(order)}] {n} {rec['Version']}")
+            data = s.download(rec, cache); done += len(data)
+            all_kept += s.install_one(n, data)
+            if i % 20 == 19: s.save_db()
+        s.apply_alternatives()
+        s.save_db()
+        s.post_install(order)
+        if all_kept:
+            with open(os.path.join(s.state, "kept-files.log"), "a") as f:
+                for p in all_kept: f.write(p + "\n")
+            log(f"{len(all_kept)} files already present were kept (see /{STATE}/kept-files.log).")
+        log(f"Installed {len(order)} packages in {time.time() - t0:.0f}s.")
+
+    def remove(s, names):
+        for n in names:
+            rec = s.db["packages"].pop(n, None)
+            if not rec: log(f"{n}: not installed"); continue
+            for p in sorted(rec["files"], reverse=True):
+                if s.db["owners"].get(p) == n:
+                    del s.db["owners"][p]
+                    try: os.unlink(os.path.join(s.root, p.lstrip("/")))
+                    except OSError: pass
+            log(f"Removed {n}.")
+        s.apply_alternatives()
+        s.save_db()
+
+    def verify(s, names, cache):
+        """Packages whose installed files differ from the .deb's md5sums (the
+        cached .deb is read; packages without one are skipped)."""
+        import hashlib as _h
+        if not s.pkgs: s.load_lists()
+        names = names or sorted(s.db["packages"])
+        bad = []
+        for n in names:
+            rec = s.pkgs.get(n); inst = s.db["packages"].get(n)
+            if not rec or not inst: continue
+            path = os.path.join(cache, os.path.basename(rec["Filename"]))
+            if not os.path.exists(path): continue
+            with open(path, "rb") as f: m = s.deb_members(f.read())
+            cn = next((k for k in m if k.startswith("control.tar")), None)
+            if not cn: continue
+            with s.open_tar(cn, m[cn]) as t:
+                ti = next((x for x in t.getmembers() if x.name in ("./md5sums", "md5sums")), None)
+                sums = t.extractfile(ti).read().decode("utf-8", "replace") if ti else ""
+            owned = set(inst["files"])
+            for line in sums.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) != 2: continue
+                want, rel = parts
+                p = s.target("./" + rel)
+                if p not in owned: continue                       # kept: Alpine's (or the user's)
+                full = os.path.join(s.root, p.lstrip("/"))
+                if os.path.islink(full) or not os.path.isfile(full): continue
+                with open(full, "rb") as f: got = _h.md5(f.read()).hexdigest()
+                if got != want:
+                    print(f"{n}: {p}")
+                    if n not in bad: bad.append(n)
+        log(f"{len(bad)} package(s) with changed files" + (": " + " ".join(bad) if bad else "."))
+        return bad
+
+    def reinstall(s, names, cache):
+        names = [n for n in names if n in s.db["packages"] or log(f"{n}: not installed")]
+        if not s.pkgs: s.load_lists()
+        for n in names:
+            if n not in s.pkgs: log(f"{n}: not in the package lists"); continue
+            s.install_one(n, s.download(s.pkgs[n], cache)); log(f"Reinstalled {n}.")
+        s.apply_alternatives(); s.save_db(); s.post_install(names)
+
+def main(argv):
+    root, cache, yes, args = "/", None, False, []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--root": root = argv[i + 1]; i += 2; continue
+        if a == "--cache": cache = argv[i + 1]; i += 2; continue
+        if a in ("-y", "--yes"): yes = True; i += 1; continue
+        args.append(a); i += 1
+    if not args: print(__doc__); return 1
+    if root == "/" and os.geteuid() != 0 and args[0] in ("update", "install", "remove", "reinstall"):
+        sys.exit("hyena-deb: run it as root (doas hyena-deb ...)")
+    r = Repo(root)
+    cache = cache or os.path.join(root, "var/cache/hyena-deb")
+    cmd, rest = args[0], args[1:]
+    if cmd == "update": r.update()
+    elif cmd == "install": r.install(rest, cache, yes)
+    elif cmd == "remove": r.remove(rest)
+    elif cmd == "reinstall": r.reinstall(rest, cache)
+    elif cmd == "verify": return 1 if r.verify(rest, cache) else 0
+    elif cmd == "list":
+        for n, v in sorted(r.db["packages"].items()): print(n, v["version"])
+    elif cmd == "files":
+        for p in r.db["packages"].get(rest[0], {}).get("files", []): print(p)
+    elif cmd == "show":
+        r.load_lists(); rec = r.pkgs.get(rest[0])
+        if not rec: return 1
+        for k, v in rec.items():
+            if not k.startswith("_"): print(f"{k}: {v}")
+    elif cmd == "plan":
+        order, missing = r.resolve(rest)
+        for n in order: print(n, r.pkgs[n]["Version"], r.pkgs[n].get("Size", "?"))
+        if missing: print("missing:", ", ".join(sorted(set(missing))))
+        print(f"{len(order)} packages, {sum(int(r.pkgs[n].get('Size', 0)) for n in order) / 1e6:.1f} MB")
+    else:
+        print(__doc__); return 1
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

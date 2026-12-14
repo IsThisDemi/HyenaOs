@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""hyena-admind — the administrative service behind System Settings and the
+App Store (a small, auditable stand-in for polkit + PackageKit).
+
+Runs as root, started by the system at login.  Clients connect to the Unix
+socket /run/hyena-admin.sock and send one JSON object per line:
+
+    {"op": "auth", "password": "..."}
+    {"op": "install", "source": "deb" | "apk", "packages": ["name", ...]}
+    {"op": "remove",  "source": "deb" | "apk", "packages": [...]}
+    {"op": "refresh"}                         package lists of both sources
+    {"op": "set-password", "current": "...", "new": "..."}
+    {"op": "set-timezone", "zone": "Europe/Rome"}
+
+Replies are JSON lines too: {"progress": "..."} while an operation runs, then
+{"ok": true} or {"ok": false, "error": "..."}.
+
+Who may ask: the caller's uid comes from SO_PEERCRED (the kernel's, not the
+client's word); it must be root or a member of the "wheel" group, and must
+have proven its password ("auth", checked against /etc/shadow) on this
+connection within the last 5 minutes — as macOS asks an administrator's
+password before installing software.  Nothing is run through a shell;
+package names are checked against a strict pattern."""
+import crypt, grp, json, os, pwd, re, socket, spwd, struct, subprocess, sys, threading, time
+
+SOCK = "/run/hyena-admin.sock"
+AUTH_TTL = 300
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,99}$")
+ZONE_RE = re.compile(r"^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$")
+LOG = "/var/log/hyena-admind.log"
+
+def log(msg):
+    try:
+        with open(LOG, "a") as f: f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError: pass
+
+def peer_uid(conn):
+    data = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    pid, uid, gid = struct.unpack("3i", data)
+    return pid, uid
+
+def is_admin(uid):
+    if uid == 0: return True
+    try:
+        name = pwd.getpwuid(uid).pw_name
+        return name in grp.getgrnam("wheel").gr_mem or pwd.getpwuid(uid).pw_gid == grp.getgrnam("wheel").gr_gid
+    except KeyError:
+        return False
+
+def check_password(uid, password):
+    try:
+        name = pwd.getpwuid(uid).pw_name
+        h = spwd.getspnam(name).sp_pwdp
+    except (KeyError, PermissionError):
+        return False
+    if not h or h[0] in "!*": return False
+    return crypt.crypt(password, h) == h
+
+class Session:
+    def __init__(self, conn):
+        self.conn = conn
+        self.pid, self.uid = peer_uid(conn)
+        self.auth_until = 0
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        with self.lock:
+            try: self.conn.sendall((json.dumps(obj) + "\n").encode())
+            except OSError: pass
+
+    def run(self, argv):
+        """Runs a command, forwarding its output lines as progress."""
+        log(f"uid {self.uid}: {' '.join(argv)}")
+        env = dict(os.environ, PATH="/usr/sbin:/usr/bin:/sbin:/bin", LANG="C.UTF-8")
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
+        for raw in p.stdout:
+            line = raw.decode(errors="replace").rstrip()
+            if line: self.send({"progress": line[:300]})
+        return p.wait()
+
+    def need_auth(self):
+        if self.uid == 0 or time.time() < self.auth_until: return None
+        return "authentication required"
+
+    def handle(self, req):
+        op = req.get("op")
+        if op == "set-password":
+            if not check_password(self.uid, str(req.get("current", ""))):
+                return {"ok": False, "error": "the current password is not right"}
+            new = str(req.get("new", ""))
+            if len(new) < 4 or "\n" in new or ":" in new:
+                return {"ok": False, "error": "choose a password of at least 4 characters"}
+            name = pwd.getpwuid(self.uid).pw_name
+            p = subprocess.run(["chpasswd"], input=f"{name}:{new}\n".encode(), capture_output=True)
+            log(f"uid {self.uid}: password changed" if p.returncode == 0 else f"uid {self.uid}: chpasswd failed")
+            return {"ok": p.returncode == 0} if p.returncode == 0 else {"ok": False, "error": p.stderr.decode(errors="replace")[:200]}
+        if not is_admin(self.uid):
+            return {"ok": False, "error": "only administrators (group wheel) can do this"}
+        if op == "auth":
+            time.sleep(0.5)                                   # slows down guessing
+            if check_password(self.uid, str(req.get("password", ""))):
+                self.auth_until = time.time() + AUTH_TTL
+                return {"ok": True}
+            log(f"uid {self.uid}: wrong password")
+            return {"ok": False, "error": "wrong password"}
+        err = self.need_auth()
+        if err: return {"ok": False, "error": err, "auth": True}
+        if op in ("install", "remove"):
+            src, pk = req.get("source"), req.get("packages") or []
+            if src not in ("deb", "apk") or not pk or not all(isinstance(n, str) and NAME_RE.match(n) for n in pk):
+                return {"ok": False, "error": "bad request"}
+            if src == "apk": argv = ["apk", "add" if op == "install" else "del", "--no-progress"] + pk
+            else: argv = ["hyena-deb", "-y", "install" if op == "install" else "remove"] + pk
+            rc = self.run(argv)
+            return {"ok": rc == 0} if rc == 0 else {"ok": False, "error": f"{argv[0]} exited with status {rc}"}
+        if op == "refresh":
+            rc1 = self.run(["apk", "update", "--no-progress"])
+            rc2 = self.run(["hyena-deb", "update"]) if os.path.exists("/usr/bin/hyena-deb") else 0
+            return {"ok": rc1 == 0 and rc2 == 0}
+        if op == "set-timezone":
+            zone = str(req.get("zone", ""))
+            path = "/usr/share/zoneinfo/" + zone
+            if not ZONE_RE.match(zone) or ".." in zone or not os.path.isfile(path):
+                return {"ok": False, "error": "unknown time zone"}
+            tmp = "/etc/localtime.new"
+            if os.path.lexists(tmp): os.unlink(tmp)
+            os.symlink(path, tmp); os.replace(tmp, "/etc/localtime")
+            with open("/etc/timezone", "w") as f: f.write(zone + "\n")
+            log(f"uid {self.uid}: time zone {zone}")
+            return {"ok": True}
+        return {"ok": False, "error": "unknown operation"}
+
+    def serve(self):
+        buf = b""
+        while True:
+            try: chunk = self.conn.recv(65536)
+            except OSError: break
+            if not chunk: break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try: req = json.loads(line)
+                except ValueError: self.send({"ok": False, "error": "bad json"}); continue
+                try: self.send(self.handle(req))
+                except Exception as e:                       # keep serving
+                    log(f"error: {e!r}"); self.send({"ok": False, "error": str(e)[:200]})
+        self.conn.close()
+
+def main():
+    if os.geteuid() != 0: sys.exit("hyena-admind: must run as root")
+    os.makedirs("/run", exist_ok=True)
+    if os.path.exists(SOCK): os.unlink(SOCK)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK); os.chmod(SOCK, 0o666); srv.listen(8)
+    log("started")
+    busy = threading.Lock()                                  # one package operation at a time
+    while True:
+        conn, _ = srv.accept()
+        s = Session(conn)
+        orig = s.handle
+        def guarded(req, orig=orig):
+            if req.get("op") in ("install", "remove", "refresh"):
+                with busy: return orig(req)
+            return orig(req)
+        s.handle = guarded
+        threading.Thread(target=s.serve, daemon=True).start()
+
+if __name__ == "__main__":
+    main()

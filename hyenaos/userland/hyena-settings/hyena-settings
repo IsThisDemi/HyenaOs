@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""System Settings — HyenaOS's settings app (GTK 4 + libadwaita).
+
+Desktop preferences (appearance, accent, wallpaper, Dock, clock) live in
+~/.config/hyenaos/settings, which the desktop applies as soon as the file
+changes.  System changes (password, time zone) go through hyena-admind,
+which asks for the administrator password."""
+import glob, os, re, shutil, subprocess, sys, time
+
+sys.path.insert(0, "/usr/lib/hyenaos/python")
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from hyenaos_common import Admin, apply_desktop_style, install_css, on_settings_changed, read_settings, with_admin, write_settings
+
+WALLPAPERS = "/System/Library/Desktop Pictures"
+ACCENTS = [("blue", "#0A84FF"), ("purple", "#BF5AF2"), ("pink", "#FF375F"), ("red", "#FF453A"),
+           ("orange", "#FF9F0A"), ("yellow", "#FFD60A"), ("green", "#30D158"), ("graphite", "#8E8E93")]
+DEFAULTS = {"appearance": "dark", "accent": "blue", "wallpaper": "savanna-dusk.png", "dock_size": "58",
+            "dock_magnification": "on", "clock_24h": "on", "clock_date": "on"}
+
+
+def sh(argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+class Settings(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.hyenaos.Settings", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.admin = Admin()
+        self.cfg = dict(DEFAULTS, **read_settings())
+
+    # ── helpers ──────────────────────────────────────────────────────────
+    def save(self):
+        write_settings(self.cfg)
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+
+    def page(self, title, icon):
+        p = Adw.PreferencesPage(title=title, icon_name=icon)
+        return p
+
+    # ── pages ─────────────────────────────────────────────────────────────
+    def page_appearance(self):
+        p = self.page("Appearance", "preferences-desktop-appearance-symbolic")
+        g = Adw.PreferencesGroup(title="Appearance")
+        row = Adw.ActionRow(title="Style", subtitle="Light or dark menus, Dock and windows")
+        box = Gtk.Box(spacing=0, css_classes=["linked"], valign=Gtk.Align.CENTER)
+        light = Gtk.ToggleButton(label="Light"); dark = Gtk.ToggleButton(label="Dark", group=light)
+        (dark if self.cfg["appearance"] == "dark" else light).set_active(True)
+        def on_style(b, mode):
+            if b.get_active():
+                self.cfg["appearance"] = mode; self.save(); apply_desktop_style()
+        light.connect("toggled", on_style, "light"); dark.connect("toggled", on_style, "dark")
+        def external(cfg):                                   # changed elsewhere (Control Center)
+            self.cfg.update(cfg)
+            want = dark if cfg.get("appearance", "dark") == "dark" else light
+            if not want.get_active(): want.set_active(True)
+            self.on_accent(None, cfg.get("accent", "blue"))
+            self.on_wallpaper(None, cfg.get("wallpaper", ""), save=False)
+        on_settings_changed(external)
+        box.append(light); box.append(dark); row.add_suffix(box); g.add(row)
+
+        row = Adw.ActionRow(title="Accent colour", subtitle="Selections, buttons and highlights")
+        dots = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        self.accent_buttons = {}
+        css = ""
+        for name, rgb in ACCENTS:
+            css += f".accent-{name} {{ background: {rgb}; }}\n"
+            b = Gtk.Button(css_classes=["accent-dot", f"accent-{name}"], tooltip_text=name.capitalize())
+            b.connect("clicked", self.on_accent, name)
+            self.accent_buttons[name] = b; dots.append(b)
+        prov = Gtk.CssProvider(); prov.load_from_string(css)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.on_accent(None, self.cfg["accent"])
+        row.add_suffix(dots); g.add(row)
+        p.add(g)
+
+        g = Adw.PreferencesGroup(title="Wallpaper")
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12,
+                           row_spacing=12, homogeneous=True)
+        self.wall_pics = {}
+        for path in sorted(glob.glob(os.path.join(WALLPAPERS, "*.png")) + glob.glob(os.path.join(WALLPAPERS, "*.jpg"))):
+            name = os.path.basename(path)
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True, css_classes=["wallpaper"])
+            pic.set_size_request(200, 112)
+            try:
+                tex = Gdk.Texture.new_from_filename(path)
+                pic.set_paintable(tex)
+            except GLib.Error:
+                continue
+            label = Gtk.Label(label=re.sub(r"[-_]", " ", os.path.splitext(name)[0]).title(), css_classes=["caption"])
+            v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6); v.append(pic); v.append(label)
+            btn = Gtk.Button(child=v, css_classes=["flat"])
+            btn.connect("clicked", self.on_wallpaper, name)
+            self.wall_pics[name] = pic
+            flow.append(btn)
+        self.on_wallpaper(None, self.cfg["wallpaper"], save=False)
+        g.add(flow); p.add(g)
+        return p
+
+    def on_accent(self, btn, name):
+        for n, b in self.accent_buttons.items():
+            (b.add_css_class if n == name else b.remove_css_class)("selected")
+        if btn is not None:
+            self.cfg["accent"] = name; self.save(); apply_desktop_style()
+
+    def on_wallpaper(self, btn, name, save=True):
+        for n, pic in self.wall_pics.items():
+            (pic.add_css_class if n == name else pic.remove_css_class)("wallpaper-selected")
+        if save:
+            self.cfg["wallpaper"] = name; self.save()
+
+    def page_desktop(self):
+        p = self.page("Desktop & Dock", "user-desktop-symbolic")
+        g = Adw.PreferencesGroup(title="Dock")
+        row = Adw.ActionRow(title="Size")
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 40, 80, 2)
+        scale.set_size_request(260, -1); scale.set_draw_value(False)
+        scale.set_value(int(self.cfg["dock_size"]))
+        scale.add_mark(58, Gtk.PositionType.BOTTOM, None)
+        self._dock_timer = 0
+        def changed(s):
+            self.cfg["dock_size"] = str(int(s.get_value()))
+            if self._dock_timer: GLib.source_remove(self._dock_timer)
+            self._dock_timer = GLib.timeout_add(250, lambda: (self.save(), setattr(self, "_dock_timer", 0))[1] or False)
+        scale.connect("value-changed", changed)
+        row.add_suffix(Gtk.Label(label="Small", css_classes=["dim-label", "caption"]))
+        row.add_suffix(scale)
+        row.add_suffix(Gtk.Label(label="Large", css_classes=["dim-label", "caption"]))
+        g.add(row)
+        sw = Adw.SwitchRow(title="Magnification", subtitle="Icons grow under the pointer",
+                           active=self.cfg["dock_magnification"] == "on")
+        sw.connect("notify::active", lambda r, _: (self.cfg.__setitem__("dock_magnification", "on" if r.get_active() else "off"), self.save()))
+        g.add(sw)
+        p.add(g)
+        g = Adw.PreferencesGroup(title="Menu Bar Clock")
+        for key, title, sub in (("clock_24h", "24-hour time", "13:45 instead of 1:45 PM"),
+                                ("clock_date", "Show the date", "Weekday, day and month before the time")):
+            r = Adw.SwitchRow(title=title, subtitle=sub, active=self.cfg[key] == "on")
+            r.connect("notify::active", lambda r, _, k=key: (self.cfg.__setitem__(k, "on" if r.get_active() else "off"), self.save()))
+            g.add(r)
+        p.add(g)
+        return p
+
+    def page_datetime(self):
+        p = self.page("Date & Time", "preferences-system-time-symbolic")
+        g = Adw.PreferencesGroup(title="Time Zone")
+        zones = []
+        base = "/usr/share/zoneinfo"
+        for region in ("Africa", "America", "Antarctica", "Asia", "Atlantic", "Australia", "Europe", "Indian", "Pacific"):
+            for path in sorted(glob.glob(os.path.join(base, region, "*")) + glob.glob(os.path.join(base, region, "*", "*"))):
+                if os.path.isfile(path):
+                    zones.append(os.path.relpath(path, base))
+        zones = ["UTC"] + sorted(set(zones))
+        try:
+            cur = open("/etc/timezone").read().strip()
+        except OSError:
+            cur = "UTC"
+        model = Gtk.StringList.new(zones)
+        combo = Adw.ComboRow(title="Time zone", model=model, enable_search=True)
+        combo.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        if cur in zones: combo.set_selected(zones.index(cur))
+        self._tz_ready = False
+        def on_zone(r, _):
+            if not self._tz_ready: return
+            zone = zones[r.get_selected()]
+            def done(res, err):
+                self.toast(str(err) if err else f"Time zone set to {zone}")
+                self.refresh_clock()
+            with_admin(self.win, self.admin, f"System Settings wants to set the time zone to {zone}.",
+                       {"op": "set-timezone", "zone": zone}, done)
+        combo.connect("notify::selected", on_zone)
+        GLib.idle_add(lambda: setattr(self, "_tz_ready", True))
+        g.add(combo)
+        self.clock_row = Adw.ActionRow(title="Current time")
+        g.add(self.clock_row); self.refresh_clock()
+        GLib.timeout_add_seconds(1, lambda: self.refresh_clock() or True)
+        p.add(g)
+        return p
+
+    def refresh_clock(self):
+        if hasattr(self, "clock_row"):
+            self.clock_row.set_subtitle(sh(["date", "+%A %d %B %Y, %H:%M:%S %Z"]).strip())
+
+    def page_network(self):
+        p = self.page("Network", "network-wired-symbolic")
+        g = Adw.PreferencesGroup(title="Connections")
+        addrs = {}
+        for line in sh(["ip", "-o", "-4", "addr", "show"]).splitlines():
+            f = line.split()
+            if len(f) >= 4: addrs.setdefault(f[1], []).append(f[3])
+        links = re.findall(r"^\d+: ([^:@]+)[^\n]*state (\w+)", sh(["ip", "link"]), re.M)
+        for name, state in links or [(n, "UP") for n in addrs]:
+            if name == "lo": continue
+            r = Adw.ActionRow(title=f"Ethernet ({name})", subtitle=", ".join(addrs.get(name, [])) or "No address",
+                              icon_name="network-wired-symbolic")
+            r.add_suffix(Gtk.Label(label="Connected" if state in ("UP", "UNKNOWN") and addrs.get(name) else state.capitalize(),
+                                   css_classes=["dim-label"]))
+            g.add(r)
+        p.add(g)
+        g = Adw.PreferencesGroup(title="Details")
+        gw = re.search(r"default via (\S+)", sh(["ip", "route"]))
+        g.add(Adw.ActionRow(title="Router", subtitle=gw.group(1) if gw else "—"))
+        try:
+            dns = re.findall(r"^nameserver\s+(\S+)", open("/etc/resolv.conf").read(), re.M)
+        except OSError:
+            dns = []
+        g.add(Adw.ActionRow(title="DNS servers", subtitle=", ".join(dns) or "—"))
+        g.add(Adw.ActionRow(title="Host name", subtitle=os.uname().nodename))
+        p.add(g)
+        return p
+
+    def page_users(self):
+        p = self.page("Users", "system-users-symbolic")
+        g = Adw.PreferencesGroup(title="Your Account")
+        import pwd, grp
+        me = pwd.getpwuid(os.getuid())
+        admin = me.pw_name in grp.getgrnam("wheel").gr_mem if "wheel" in [x.gr_name for x in grp.getgrall()] else False
+        row = Adw.ActionRow(title=me.pw_gecos.split(",")[0] or me.pw_name.capitalize(),
+                            subtitle=f"{me.pw_name} · {'Administrator' if admin else 'Standard user'} · {me.pw_dir}")
+        av = Adw.Avatar(size=48, text=me.pw_name, show_initials=True)
+        pic = "/System/Library/Users/hyena.png"
+        if os.path.exists(pic):
+            try: av.set_custom_image(Gdk.Texture.new_from_filename(pic))
+            except GLib.Error: pass
+        row.add_prefix(av); g.add(row)
+        btn = Adw.ButtonRow(title="Change Password…")
+        btn.connect("activated", self.change_password)
+        g.add(btn)
+        p.add(g)
+        return p
+
+    def change_password(self, *_):
+        dlg = Adw.AlertDialog(heading="Change Password")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cur, new, again = (Gtk.PasswordEntry(show_peek_icon=True) for _ in range(3))
+        for e, ph in ((cur, "Current password"), (new, "New password"), (again, "Repeat new password")):
+            e.set_property("placeholder-text", ph); box.append(e)
+        err = Gtk.Label(css_classes=["error"], visible=False, wrap=True); box.append(err)
+        dlg.set_extra_child(box)
+        dlg.add_response("cancel", "Cancel"); dlg.add_response("ok", "Change Password")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        def on_resp(d, resp):
+            if resp != "ok": return
+            if new.get_text() != again.get_text():
+                err.set_text("The new passwords do not match."); err.set_visible(True); dlg.present(self.win); return
+            def done(r, e):
+                if e:
+                    err.set_text(str(e)); err.set_visible(True); dlg.present(self.win)
+                else:
+                    self.toast("Password changed")
+            self.admin.call_async({"op": "set-password", "current": cur.get_text(), "new": new.get_text()}, done)
+        dlg.connect("response", on_resp)
+        dlg.present(self.win)
+
+    def page_about(self):
+        p = self.page("About", "help-about-symbolic")
+        g = Adw.PreferencesGroup()
+        logo = Gtk.Image(icon_name="computer-symbolic", pixel_size=96)
+        if os.path.exists("/System/Library/Icons/launchpad-256.png"):
+            logo = Gtk.Picture.new_for_filename("/System/Library/Icons/launchpad-256.png"); logo.set_size_request(96, 96)
+        head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, halign=Gtk.Align.CENTER, margin_bottom=12)
+        head.append(logo)
+        head.append(Gtk.Label(label="HyenaOS", css_classes=["hero"]))
+        head.append(Gtk.Label(label="Version 0.9 “Savanna” · ARM64", css_classes=["dim-label"]))
+        g.add(head); p.add(g)
+        g = Adw.PreferencesGroup(title="This Computer")
+        cpu = re.search(r"model name\s*:\s*(.+)", open("/proc/cpuinfo").read())
+        ncpu = open("/proc/cpuinfo").read().count("processor")
+        mem = int(re.search(r"MemTotal:\s+(\d+)", open("/proc/meminfo").read()).group(1)) // 1024
+        st = os.statvfs("/")
+        total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        up = float(open("/proc/uptime").read().split()[0])
+        u = os.uname()
+        for title, sub in (("Processor", f"{cpu.group(1) if cpu else u.machine} · {ncpu} core{'s' if ncpu != 1 else ''}"),
+                           ("Memory", f"{mem / 1024:.1f} GB"),
+                           ("Storage", f"{free / 1e9:.1f} GB available of {total / 1e9:.1f} GB"),
+                           ("Kernel", f"HyenaOS kernel ({u.sysname} ABI {u.release})"),
+                           ("Userland", f"Alpine Linux {open('/etc/alpine-release').read().strip()}" if os.path.exists("/etc/alpine-release") else "Alpine Linux"),
+                           ("Applications", f"{len(glob.glob('/usr/share/applications/*.desktop'))} installed"),
+                           ("Up for", time.strftime("%H h %M min", time.gmtime(up)) if up < 86400 else f"{int(up // 86400)} days")):
+            g.add(Adw.ActionRow(title=title, subtitle=sub))
+        p.add(g)
+        return p
+
+    # ── window ────────────────────────────────────────────────────────────
+    def do_activate(self):
+        if getattr(self, "win", None):
+            self.win.present(); return
+        install_css()
+        self.win = Adw.ApplicationWindow(application=self, title="System Settings", default_width=980, default_height=680)
+        self.toasts = Adw.ToastOverlay()
+        split = Adw.NavigationSplitView(min_sidebar_width=220, max_sidebar_width=260)
+        pages = [self.page_appearance(), self.page_desktop(), self.page_network(), self.page_datetime(),
+                 self.page_users(), self.page_about()]
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        lst = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        for pg in pages:
+            stack.add_named(pg, pg.get_title())
+            row = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=6)
+            row.append(Gtk.Image(icon_name=pg.get_icon_name()))
+            row.append(Gtk.Label(label=pg.get_title(), xalign=0))
+            lst.append(row)
+        content_title = Adw.WindowTitle(title=pages[0].get_title())
+        def on_row(l, r):
+            if r is None: return
+            pg = pages[r.get_index()]
+            stack.set_visible_child(pg); content_title.set_title(pg.get_title())
+            split.set_show_content(True)
+        lst.connect("row-selected", on_row)
+        side = Adw.ToolbarView(); side.add_top_bar(Adw.HeaderBar(show_title=False)); side.set_content(Gtk.ScrolledWindow(child=lst))
+        content = Adw.ToolbarView(); hb = Adw.HeaderBar(title_widget=content_title); content.add_top_bar(hb); content.set_content(stack)
+        split.set_sidebar(Adw.NavigationPage(child=side, title="Settings"))
+        split.set_content(Adw.NavigationPage(child=content, title="Settings"))
+        self.toasts.set_child(split)
+        self.win.set_content(self.toasts)
+        lst.select_row(lst.get_row_at_index(0))
+        self.win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(Settings().run(sys.argv))

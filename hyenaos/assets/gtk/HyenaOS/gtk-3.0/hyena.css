@@ -1,0 +1,43 @@
+/* HyenaOS window controls for GTK apps that draw their own title bar
+ * (header bars, Firefox's tab strip): the same traffic lights as native
+ * windows — 13 px circles 21 px apart, on the left (gtk-decoration-layout),
+ * the symbol showing on hover, grey when the window is in the background. */
+headerbar button.titlebutton,
+.titlebar button.titlebutton,
+button.titlebutton {
+  min-width: 13px;
+  min-height: 13px;
+  padding: 0;
+  margin: 0 4px;
+  border: none;
+  border-radius: 9999px;
+  background-image: none;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14);
+  -gtk-icon-shadow: none;
+  color: transparent;
+  transition: none;
+}
+headerbar button.titlebutton image,
+.titlebar button.titlebutton image,
+button.titlebutton image { -gtk-icon-transform: scale(0.62); }
+
+button.titlebutton.close    { background-color: #ff5f57; }
+button.titlebutton.minimize { background-color: #febc2e; }
+button.titlebutton.maximize { background-color: #28c840; }
+button.titlebutton.close:hover    { color: #4d100a; background-color: #ff5f57; }
+button.titlebutton.minimize:hover { color: #7a4500; background-color: #febc2e; }
+button.titlebutton.maximize:hover { color: #0a4b12; background-color: #28c840; }
+button.titlebutton.close:active    { background-color: #e0443e; }
+button.titlebutton.minimize:active { background-color: #dfa023; }
+button.titlebutton.maximize:active { background-color: #1dad2b; }
+
+/* background windows: grey lights, as on macOS */
+headerbar:backdrop button.titlebutton,
+.titlebar:backdrop button.titlebutton,
+button.titlebutton:backdrop { background-color: rgba(128, 128, 128, 0.42); color: transparent; }
+
+/* first light 21 px from the window edge */
+headerbar { padding-left: 10px; }
+
+/* rounded window corners matching the window server's (11 px) */
+decoration, window.csd > decoration { border-radius: 11px 11px 0 0; }

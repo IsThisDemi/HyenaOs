@@ -1,0 +1,3 @@
+/* HyenaOS GTK 3 theme, dark variant. */
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css");
+@import url("hyena.css");

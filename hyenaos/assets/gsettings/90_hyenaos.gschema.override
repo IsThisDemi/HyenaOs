@@ -1,0 +1,9 @@
+# HyenaOS defaults for GTK/GNOME settings (GTK 4 reads the window-button
+# layout from here on Wayland, not from settings.ini).
+[org.gnome.desktop.wm.preferences]
+button-layout='close,minimize,maximize:'
+
+[org.gnome.desktop.interface]
+font-name='Inter 10'
+document-font-name='Inter 10'
+monospace-font-name='JetBrains Mono 10'

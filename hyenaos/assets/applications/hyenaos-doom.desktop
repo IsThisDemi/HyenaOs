@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DOOM
+GenericName=First-person shooter
+Comment=The 1993 classic (shareware episode), built for HyenaOS
+Exec=/bin/doom -iwad /doom1.wad
+Icon=/System/Library/Icons/games-256.png
+Categories=Game;ActionGame;
+Keywords=game;fps;shooter;
