@@ -51,7 +51,21 @@
 
 ## Try it
 
-On an Apple Silicon Mac (toolchain and options in [BUILDING.md](docs/BUILDING.md)):
+The quickest way: download a ready-made disk image from the
+[latest release](https://github.com/IsThisDemi/HyenaOs/releases/latest) and
+start it in QEMU (`brew install qemu`) on an Apple Silicon Mac:
+
+```sh
+unzip hyenaos-0.9.0-arm64.zip
+qemu-system-aarch64 -M virt,acpi=off -accel hvf -cpu host -m 4G \
+  -bios "$(brew --prefix qemu)/share/qemu/edk2-aarch64-code.fd" \
+  -drive file=hyenaos.img,format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0 \
+  -device virtio-gpu-device,xres=1920,yres=1080 \
+  -device virtio-keyboard-device -device virtio-tablet-device \
+  -netdev user,id=n0 -device virtio-net-device,netdev=n0 -device virtio-rng-device
+```
+
+To build it yourself (toolchain and options in [BUILDING.md](docs/BUILDING.md)):
 
 ```sh
 cd hyenaos

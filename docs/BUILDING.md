@@ -23,8 +23,13 @@ The system disk starts from Alpine's minirootfs; the desktop's own services
 need a few Alpine packages, installed once on the running system:
 
 ```sh
-doas apk add python3 py3-gobject3 gtk4.0 libadwaita dbus bash
+doas apk add python3 py3-gobject3 gtk4.0 libadwaita mesa-gles adwaita-icon-theme dbus bash
+doas hyena-deb update && doas hyena-deb install deepin-icon-theme   # app icons
 ```
+
+GTK 4 aborts at start without `mesa-gles` (libGLESv2); without the icon themes
+the Dock and the apps show placeholder icons.  The images in the GitHub releases
+come with all of this installed.
 
 `HYENA_DEEPIN=1 make arm64-rootfs` also preinstalls deepin's apps on the
 system disk (about 700 MB to download; needs a case-sensitive build volume).
